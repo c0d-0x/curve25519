@@ -1,10 +1,17 @@
-use crate::errors::Curve25519Error;
+use crate::errors::{Curve25519Error, Curve25519Result};
 use crate::montgomery::MontgomeryPoint;
+use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-#[derive(Debug, Clone, Default, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
 pub struct Scalar {
     pub bytes: [u8; 32],
+}
+
+impl fmt::Debug for Scalar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Scalar([REDACTED])")
+    }
 }
 
 impl From<MontgomeryPoint> for Scalar {
@@ -20,12 +27,20 @@ impl From<[u8; 32]> for Scalar {
 }
 
 impl Scalar {
-    pub fn random_bytes<const N: usize>() -> Result<[u8; N], Curve25519Error> {
+    pub fn random_bytes<const N: usize>() -> Curve25519Result<[u8; N]> {
         let mut buf = [0u8; N];
         match getrandom::fill(&mut buf) {
             Ok(_) => Ok(buf),
             Err(e) => Err(Curve25519Error::FetchRandomBytes(e)),
         }
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self { bytes }
+    }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.bytes
     }
 
     pub fn public_key(&self) -> MontgomeryPoint {
@@ -60,6 +75,17 @@ mod test {
     }
 
     // TODO: scalar entropy and statistical(NIST, dieharder,ent) rand test
+    #[test]
+    fn scalar_debug_does_not_leak_bytes() {
+        let secret = [0xABu8; 32];
+        let scalar = Scalar::from_bytes(secret);
+        let debug = format!("{scalar:?}");
+        assert!(!debug.contains("171"));
+        assert!(!debug.to_lowercase().contains("abab"));
+        assert_eq!(debug, "Scalar([REDACTED])");
+        assert_eq!(scalar.to_bytes(), secret);
+    }
+
     #[test]
     fn scalar_zeroized_on_drop() {
         let mut s = core::mem::ManuallyDrop::new(Scalar { bytes: [0xaa; 32] });

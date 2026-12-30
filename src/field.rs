@@ -1,119 +1,155 @@
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+const LIMBS: usize = 5;
+const LIMB_BITS: u32 = 51;
+const LIMB_MASK: u64 = (1u64 << LIMB_BITS) - 1;
+const LIMB_MASK_U128: u128 = LIMB_MASK as u128;
+
 // 256 bit field element, for all (x,y) in F_P
-// X = [64bit x16 ], Y = calculatable from X
+// 5 limbs of 51 bits each, in little-endian order: x = sum(limb[i] * 2^(51*i))
 #[derive(Debug, Clone, Default, Zeroize, ZeroizeOnDrop)]
-pub struct FieldElement(pub [i64; 16]);
+pub struct FieldElement(pub(crate) [u64; LIMBS]);
 
 impl FieldElement {
-    pub const ONE: FieldElement = FieldElement([
-        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-    ]);
+    pub const ONE: FieldElement = FieldElement([0x01, 0x00, 0x00, 0x00, 0x00]);
+    pub const TWO: FieldElement = FieldElement([0x02, 0x00, 0x00, 0x00, 0x00]);
+    pub const THREE: FieldElement = FieldElement([0x03, 0x00, 0x00, 0x00, 0x00]);
+    pub const FIVE: FieldElement = FieldElement([0x05, 0x00, 0x00, 0x00, 0x00]);
+    pub const NINE: FieldElement = FieldElement([0x09, 0x00, 0x00, 0x00, 0x00]);
+    pub const ELEVEN: FieldElement = FieldElement([0x0b, 0x00, 0x00, 0x00, 0x00]);
 
-    pub const TWO: FieldElement = FieldElement([
-        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-    ]);
+    // 2 * p = 2^256 - 38
+    const TWO_P: [u64; LIMBS] = [
+        4503599627370458,
+        4503599627370494,
+        4503599627370494,
+        4503599627370494,
+        4503599627370494,
+    ];
 
-    pub const THREE: FieldElement = FieldElement([
-        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-    ]);
+    // Normalize limbs into [0, 2^51), folding carries above limb 4 using
+    // 2^255 === 19 (mod p). Inputs are bounded for add/sub (< 3 * 2^51).
+    fn reduce_u64(mut limbs: [u64; LIMBS]) -> Self {
+        for _ in 0..2 {
+            let c0 = limbs[0] >> LIMB_BITS;
+            limbs[0] &= LIMB_MASK;
+            limbs[1] += c0;
 
-    pub const FIVE: FieldElement = FieldElement([
-        0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-    ]);
+            let c1 = limbs[1] >> LIMB_BITS;
+            limbs[1] &= LIMB_MASK;
+            limbs[2] += c1;
 
-    pub const NINE: FieldElement = FieldElement([
-        0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-    ]);
+            let c2 = limbs[2] >> LIMB_BITS;
+            limbs[2] &= LIMB_MASK;
+            limbs[3] += c2;
 
-    pub const ELEVEN: FieldElement = FieldElement([
-        0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00,
-    ]);
+            let c3 = limbs[3] >> LIMB_BITS;
+            limbs[3] &= LIMB_MASK;
+            limbs[4] += c3;
 
-    // normalize from 16bit operation of each limb
-    pub(crate) fn carry(&mut self) -> &mut Self {
-        let mut carry;
-        for i in 0..16 {
-            carry = self.0[i] >> 16;
-            self.0[i] -= carry << 16;
-            if i < 15 {
-                self.0[i + 1] += carry;
-            } else {
-                self.0[0] += 38 * carry;
-            }
+            let c4 = limbs[4] >> LIMB_BITS;
+            limbs[4] &= LIMB_MASK;
+            limbs[0] += c4 * 19;
         }
-        self
+
+        debug_assert!(limbs.iter().all(|&limb| limb <= LIMB_MASK));
+        Self(limbs)
+    }
+
+    // Normalize limbs produced by multiplication/squaring, where each limb is bounded by ~2^110 (u128).
+    fn reduce_u128(mut limbs: [u128; LIMBS]) -> Self {
+        for _ in 0..3 {
+            let mut carry = 0u128;
+            for limb in &mut limbs {
+                let v = *limb + carry;
+                *limb = v & LIMB_MASK_U128;
+                carry = v >> LIMB_BITS;
+            }
+            limbs[0] += carry * 19;
+        }
+
+        debug_assert!(limbs.iter().all(|&limb| limb <= LIMB_MASK_U128));
+        Self([
+            limbs[0] as u64,
+            limbs[1] as u64,
+            limbs[2] as u64,
+            limbs[3] as u64,
+            limbs[4] as u64,
+        ])
     }
 
     pub fn add(&self, b: &FieldElement) -> Self {
-        let mut ret = Self::default();
-        for i in 0..16 {
-            ret.0[i] = self.0[i] + b.0[i];
+        let mut limbs = [0u64; LIMBS];
+        for i in 0..LIMBS {
+            limbs[i] = self.0[i] + b.0[i];
         }
-        ret
+        Self::reduce_u64(limbs)
     }
 
     pub fn sub(&self, b: &FieldElement) -> Self {
-        let mut ret = Self::default();
-
-        for i in 0..16 {
-            ret.0[i] = self.0[i] - b.0[i];
+        let mut limbs = [0u64; LIMBS];
+        for i in 0..LIMBS {
+            // Add 2p so every limb stays non-negative before carry reduction.
+            limbs[i] = self.0[i] + Self::TWO_P[i] - b.0[i];
         }
-        ret
+        Self::reduce_u64(limbs)
     }
 
     pub fn mul(&self, b: &FieldElement) -> Self {
-        let mut ret = Self::default();
-        let mut product = [0i64; 31];
+        let mut folded = [0u128; LIMBS];
 
-        for i in 0..16 {
-            for j in 0..16 {
-                product[i + j] += self.0[i] * b.0[j];
+        for (i, &a_limb) in self.0.iter().enumerate() {
+            for (j, &b_limb) in b.0.iter().enumerate() {
+                let product = a_limb as u128 * b_limb as u128;
+                let k = i + j;
+                // 2^255 === 19 (mod p), so terms of degree >= 5 fold back.
+                if k < LIMBS {
+                    folded[k] += product;
+                } else {
+                    folded[k - LIMBS] += product * 19;
+                }
             }
         }
 
-        for i in 0..15 {
-            product[i] += 38 * product[i + 16]; // 2p = 2^(256) - 38
-        }
-
-        ret.0.copy_from_slice(&product[..16]);
-        ret.carry().carry().carry();
-        product.zeroize();
-        ret
+        Self::reduce_u128(folded)
     }
 
     pub fn sqr(&self) -> Self {
-        self.mul(self)
+        let a = &self.0;
+
+        let d0 = a[0] as u128 * a[0] as u128;
+        let d1 = 2 * a[0] as u128 * a[1] as u128;
+        let d2 = 2 * a[0] as u128 * a[2] as u128 + a[1] as u128 * a[1] as u128;
+        let d3 = 2 * (a[0] as u128 * a[3] as u128 + a[1] as u128 * a[2] as u128);
+
+        let d4 = 2 * (a[0] as u128 * a[4] as u128 + a[1] as u128 * a[3] as u128)
+            + a[2] as u128 * a[2] as u128;
+
+        let d5 = 2 * (a[1] as u128 * a[4] as u128 + a[2] as u128 * a[3] as u128);
+        let d6 = 2 * a[2] as u128 * a[4] as u128 + a[3] as u128 * a[3] as u128;
+        let d7 = 2 * a[3] as u128 * a[4] as u128;
+        let d8 = a[4] as u128 * a[4] as u128;
+
+        Self::reduce_u128([d0 + 19 * d5, d1 + 19 * d6, d2 + 19 * d7, d3 + 19 * d8, d4])
     }
 
-    pub fn pow(&self, n: u32) -> Self {
-        let mut result = Self::default();
-        result.0[0] = 0x01; // multiplicative identity
+    pub fn pow(&self, mut n: u32) -> Self {
+        let mut result = Self::ONE;
+        let mut base = self.clone();
 
-        let mut base = Self::default();
-        base.0.copy_from_slice(&self.0);
-
-        let mut exp = n;
-        while exp > 0 {
-            if exp & 1 == 1 {
+        while n > 0 {
+            if n & 0x01 == 1 {
                 result = result.mul(&base);
             }
             base = base.sqr();
-            exp >>= 1;
+            n >>= 1;
         }
 
         result
     }
 
     pub fn inv(&self) -> Self {
-        let mut inverse = Self::default();
-        inverse.0.copy_from_slice(&self.0);
+        let mut inverse = self.clone();
 
         for i in (0..=253).rev() {
             inverse = inverse.sqr();
@@ -126,10 +162,10 @@ impl FieldElement {
     }
 
     pub fn cswap(&mut self, elem: &mut FieldElement, bit: i16) {
-        let mut tmp: i64;
-        let cbit: i64 = !(bit - 1) as i64;
+        let mut tmp: u64;
+        let cbit: u64 = !((bit - 1) as u64);
 
-        for i in 0..16 {
+        for i in 0..LIMBS {
             tmp = cbit & (self.0[i] ^ elem.0[i]);
             self.0[i] ^= tmp;
             elem.0[i] ^= tmp;
@@ -137,43 +173,56 @@ impl FieldElement {
     }
 
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
-        let mut elem = Self::default();
+        let mut input = *bytes;
+        // Clear bit 255
+        input[31] &= 0x7f;
 
-        for i in 0..16 {
-            // packing bytes to a field elem in little endianne
-            elem.0[i] = bytes[2 * i] as i64 + ((bytes[2 * i + 1] as i64) << 8);
+        let mut limbs = [0u64; LIMBS];
+        let mut acc = 0u128;
+        let mut bits = 0u32;
+        let mut idx = 0usize;
+
+        for limb in &mut limbs {
+            while bits < LIMB_BITS {
+                acc |= (input[idx] as u128) << bits;
+                idx += 1;
+                bits += 8;
+            }
+
+            *limb = (acc & LIMB_MASK_U128) as u64;
+            acc >>= LIMB_BITS;
+            bits -= LIMB_BITS;
         }
-        // clear bit 255 (255-bit per FieldElement)
-        elem.0[15] &= 0x7fff;
-        elem
+        Self(limbs)
     }
 
     pub fn to_bytes(&self) -> [u8; 32] {
-        let mut bytes = [0u8; 32];
         let mut tmp = FieldElement(self.0);
         let mut m = Self::default();
-        let mut carry: i16;
-        // normalizing to [2^(16)-1] max
-        tmp.carry().carry().carry();
 
-        // normalize a field element in mod P.
+        // Subtract p in constant time; cswap keeps tmp if p > tmp.
         for _ in 0..2 {
-            m.0[0] = tmp.0[0] - 0xffed;
-            for i in 1..15 {
-                m.0[i] = tmp.0[i] - 0xffff - ((m.0[i - 1] >> 16) & 1);
-                m.0[i - 1] &= 0xffff;
+            m.0[0] = (tmp.0[0] as i64 - (LIMB_MASK - 18) as i64) as u64;
+            for i in 1..LIMBS {
+                let borrow = (m.0[i - 1] as i64 >> LIMB_BITS) & 1;
+                m.0[i] = (tmp.0[i] as i64 - LIMB_MASK as i64 - borrow) as u64;
+                m.0[i - 1] &= LIMB_MASK;
             }
 
-            m.0[15] = tmp.0[15] - 0x7fff - ((m.0[14] >> 16) & 1);
-            carry = ((m.0[15] >> 16) & 1) as i16;
-            m.0[14] &= 0xffff;
+            let carry = ((m.0[LIMBS - 1] as i64 >> LIMB_BITS) & 1) as i16;
             tmp.cswap(&mut m, 1 - carry);
         }
 
-        // loading bytes array in little endianne
-        for i in 0..16 {
-            bytes[2 * i] = (tmp.0[i] & 0xff) as u8;
-            bytes[2 * i + 1] = (tmp.0[i] >> 8) as u8;
+        // Load the 5 limbs into the little-endian byte array.
+        let mut bytes = [0u8; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            let bit = i * 8;
+            let limb = bit / LIMB_BITS as usize;
+            let shift = bit % LIMB_BITS as usize;
+            *byte = (tmp.0[limb] >> shift) as u8;
+            if shift > 43 && limb + 1 < LIMBS {
+                *byte |= (tmp.0[limb + 1] << (LIMB_BITS as usize - shift)) as u8;
+            }
         }
 
         bytes
@@ -282,5 +331,108 @@ mod tests {
             ret_bytes, expected,
             "11 + 9 = 20, 20^(100) + 11 should be equal decimal"
         );
+    }
+
+    #[test]
+    fn test_reduces_mod_p() {
+        // p = 2^255 - 19 encoded little-endian.
+        let mut p = [0xffu8; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+
+        let zero = FieldElement::from_bytes(&p);
+        assert_eq!(zero.to_bytes(), [0u8; 32]);
+
+        // p - 1 + 2 = 1 (mod p)
+        let mut p_minus_1 = p;
+        p_minus_1[0] = 0xec;
+        let one = FieldElement::from_bytes(&p_minus_1).add(&FieldElement::TWO);
+        let mut expected_one = [0u8; 32];
+        expected_one[0] = 1;
+        assert_eq!(one.to_bytes(), expected_one);
+
+        // max 255-bit value is 2^255 - 1 ≡ 18 (mod p).
+        let max = [0xffu8; 32];
+        let mut reduced = [0u8; 32];
+        reduced[0] = 18;
+        assert_eq!(FieldElement::from_bytes(&max).to_bytes(), reduced);
+    }
+
+    #[test]
+    fn test_sub_is_non_negative_and_wraps() {
+        let one = FieldElement::ONE;
+        let two = FieldElement::TWO;
+        let result = one.sub(&two);
+
+        // 1 - 2 ≡ p - 1 (mod p)
+        let mut expected = [0xffu8; 32];
+        expected[0] = 0xec;
+        expected[31] = 0x7f;
+        assert_eq!(result.to_bytes(), expected);
+    }
+
+    #[test]
+    fn test_sqr_matches_mul_on_large_limbs() {
+        // 2^255 - 1 ≡ 18 (mod p), so its square is 324 = 0x144.
+        let max = FieldElement::from_bytes(&[0xffu8; 32]);
+        let mut expected = [0u8; 32];
+        expected[0] = 0x44;
+        expected[1] = 0x01;
+
+        assert_eq!(max.mul(&max).to_bytes(), expected);
+        assert_eq!(max.sqr().to_bytes(), expected);
+        assert_eq!(max.mul(&FieldElement::ONE).to_bytes(), max.to_bytes());
+    }
+
+    #[test]
+    fn test_add_sub_cancel() {
+        let a = FieldElement::from_hex32(
+            "8e9a4d2b76c1f038e5b7a9c4d6e2f0315a7c9d1e3f5b7d9c1a3e5f7091b3d5f7",
+        );
+        let a = FieldElement::from_bytes(&a);
+        let b = FieldElement::from_hex32(
+            "f1e2d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeeff01",
+        );
+        let b = FieldElement::from_bytes(&b);
+
+        assert_eq!(a.add(&b).sub(&b).to_bytes(), a.to_bytes());
+        assert_eq!(a.sub(&b).add(&b).to_bytes(), a.to_bytes());
+        assert_eq!(a.mul(&b).to_bytes(), b.mul(&a).to_bytes());
+    }
+
+    #[test]
+    fn test_boundary_values_and_top_bit_mask() {
+        // p = 2^255 - 19, encoded little-endian.
+        let mut p_bytes = [0xffu8; 32];
+        p_bytes[0] = 0xed;
+        p_bytes[31] = 0x7f;
+
+        let mut p_plus_1_bytes = p_bytes;
+        p_plus_1_bytes[0] = 0xee;
+
+        // p and p + 1 both reduce to 0 and 1 respectively.
+        assert_eq!(FieldElement::from_bytes(&p_bytes).to_bytes(), [0u8; 32]);
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert_eq!(FieldElement::from_bytes(&p_plus_1_bytes).to_bytes(), one);
+
+        // Bit 255 is ignored on decode.
+        let mut high_bit = p_bytes;
+        high_bit[31] = 0xff;
+        assert_eq!(FieldElement::from_bytes(&high_bit).to_bytes(), [0u8; 32]);
+
+        // p - 1 plus 1 is 0, and (p + 1) - 1 is 0.
+        let mut p_minus_1 = p_bytes;
+        p_minus_1[0] = 0xec;
+        let p = FieldElement::from_bytes(&p_bytes);
+        let p_plus_1 = FieldElement::from_bytes(&p_plus_1_bytes);
+        assert_eq!(
+            FieldElement::from_bytes(&p_minus_1)
+                .add(&FieldElement::ONE)
+                .to_bytes(),
+            [0u8; 32]
+        );
+        assert_eq!(p_plus_1.sub(&FieldElement::ONE).to_bytes(), [0u8; 32]);
+        assert_eq!(p.mul(&p_plus_1).to_bytes(), [0u8; 32]);
     }
 }

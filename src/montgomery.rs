@@ -1,5 +1,6 @@
 use crate::field::FieldElement;
 use crate::scalar::Scalar;
+use std::hash::{Hash, Hasher};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, Default, Zeroize, ZeroizeOnDrop)]
@@ -17,16 +18,40 @@ impl From<Scalar> for MontgomeryPoint {
     }
 }
 
+impl From<[u8; 32]> for MontgomeryPoint {
+    fn from(bytes: [u8; 32]) -> Self {
+        MontgomeryPoint(bytes)
+    }
+}
+
+impl From<MontgomeryPoint> for [u8; 32] {
+    fn from(point: MontgomeryPoint) -> Self {
+        point.0
+    }
+}
+
+impl Hash for MontgomeryPoint {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state)
+    }
+}
+
 impl MontgomeryPoint {
-    pub(crate) const _121665: FieldElement = FieldElement([
-        0xDB41, 0x01, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0,
-    ]);
+    pub(crate) const _121665: FieldElement = FieldElement([121665, 0, 0, 0, 0]);
 
     pub(crate) const X25519_BASEPOINT: MontgomeryPoint = MontgomeryPoint([
         0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00,
     ]);
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0
+    }
 
     pub fn as_bytes(&self) -> [u8; 32] {
         self.0
@@ -48,10 +73,8 @@ impl MontgomeryPoint {
         let mut x = FieldElement::ONE;
         let mut z = FieldElement::default();
 
-        let mut a = FieldElement::default();
+        let mut a = u.clone();
         let mut b = FieldElement::ONE;
-
-        a.0.copy_from_slice(&u.0);
 
         for i in (0..=254usize).rev() {
             let bit = ((k[i >> 3] >> (i & 7)) & 1) as i16;
@@ -93,11 +116,6 @@ impl MontgomeryPoint {
 
     pub fn scalar_mul_base(scalar: &Scalar) -> Self {
         Self::X25519_BASEPOINT.scalar_mul(scalar)
-    }
-
-    //TODO: impliment a hash function for hashing a point
-    pub fn hash(&self) {
-        todo!()
     }
 }
 
